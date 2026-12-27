@@ -8,6 +8,7 @@ import {
   Play,
   Repeat,
   RotateCcw,
+  Settings2,
   SlidersHorizontal,
   Upload,
   Volume2,
@@ -20,8 +21,9 @@ import { PianoKeyboard } from './components/PianoKeyboard';
 import { renderAndParseAbc } from './music/abcParser';
 import { convertMidiToMusicXml } from './music/midiToMusicXml';
 import { extractOsmdTimeline } from './music/osmdTimeline';
+import { parseImageSheet, parsePdfSheet } from './music/pdfOmrParser';
 import { SAMPLE_SHEETS } from './music/sampleSheets';
-import type { InstrumentType, ParsedScore, SheetFormat } from './types/music';
+import type { InstrumentType, ParsedScore, SheetFormat, VisualCursorPos } from './types/music';
 
 function formatTime(sec: number): string {
   const safe = Math.max(0, Math.floor(sec));
@@ -40,22 +42,30 @@ function stripExtension(name: string): string {
   return idx >= 0 ? name.slice(0, idx) : name;
 }
 
+function getInitialIsMobile(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth <= 768;
+}
+
 export function App() {
   const osmdContainerRef = useRef<HTMLDivElement | null>(null);
   const abcContainerRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
 
   const [score, setScore] = useState<ParsedScore | null>(null);
   const [activeSampleId, setActiveSampleId] = useState<string | null>(SAMPLE_SHEETS[0].id);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [loadingText, setLoadingText] = useState<string>('Đang đọc và dựng khuông nhạc...');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
   // Playback state
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentTimeSec, setCurrentTimeSec] = useState<number>(0);
   const [currentMeasure, setCurrentMeasure] = useState<number>(1);
+  const [visualCursor, setVisualCursor] = useState<VisualCursorPos | null>(null);
   const [speed, setSpeed] = useState<number>(1.0);
   const [instrument, setInstrument] = useState<InstrumentType>('piano');
   const [transpose, setTranspose] = useState<number>(0);
@@ -63,8 +73,9 @@ export function App() {
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [isLooping, setIsLooping] = useState<boolean>(false);
   const [metronomeOn, setMetronomeOn] = useState<boolean>(false);
-  const [zoom, setZoom] = useState<number>(1.0);
-  const [showPiano, setShowPiano] = useState<boolean>(true);
+  const [zoom, setZoom] = useState<number>(() => (getInitialIsMobile() ? 0.65 : 1.0));
+  const [showPiano, setShowPiano] = useState<boolean>(() => !getInitialIsMobile());
+  const [showMobileSettings, setShowMobileSettings] = useState<boolean>(false);
   const [showAbcEditor, setShowAbcEditor] = useState<boolean>(false);
   const [abcDraft, setAbcDraft] = useState<string>('');
   const [activeNotes, setActiveNotes] = useState<Map<number, 'right' | 'left'>>(new Map());
@@ -78,7 +89,7 @@ export function App() {
   const isLoopingRef = useRef<boolean>(false);
   const metronomeRef = useRef<boolean>(false);
 
-  const playbackPosRef = useRef<number>(0); // musical seconds at 1.0x
+  const playbackPosRef = useRef<number>(0);
   const nextStepIdxRef = useRef<number>(0);
   const cursorStepIdxRef = useRef<number>(0);
   const lastFrameMsRef = useRef<number>(0);
@@ -122,10 +133,15 @@ export function App() {
     setActiveNotes(new Map());
   }, []);
 
+  const isOsmdFormat = (fmt?: SheetFormat) =>
+    fmt === 'musicxml' || fmt === 'mxl' || fmt === 'midi';
+
+  const isPageFormat = (fmt?: SheetFormat) => fmt === 'pdf' || fmt === 'image';
+
   const syncOsmdCursorToIndex = useCallback((targetIdx: number) => {
     const osmd = osmdRef.current;
     const currentScore = scoreRef.current;
-    if (!osmd || !currentScore || currentScore.format === 'abc') return;
+    if (!osmd || !currentScore || !isOsmdFormat(currentScore.format)) return;
 
     try {
       const cursor = osmd.cursor;
@@ -164,7 +180,8 @@ export function App() {
         lastBeatIndexRef.current = -1;
         setCurrentTimeSec(0);
         setCurrentMeasure(1);
-        if (osmdRef.current && scoreRef.current?.format !== 'abc') {
+        setVisualCursor(scoreRef.current?.steps[0]?.visualPos ?? null);
+        if (osmdRef.current && isOsmdFormat(scoreRef.current?.format)) {
           try {
             osmdRef.current.cursor.reset();
             cursorStepIdxRef.current = 0;
@@ -177,23 +194,26 @@ export function App() {
     [clearNoteTimers]
   );
 
-  const highlightNoteTemporarily = useCallback((midi: number, hand: 'right' | 'left', durationMs: number) => {
-    const clampedMidi = Math.max(21, Math.min(108, midi));
-    setActiveNotes((prev) => {
-      const next = new Map(prev);
-      next.set(clampedMidi, hand);
-      return next;
-    });
-    const timerId = window.setTimeout(() => {
+  const highlightNoteTemporarily = useCallback(
+    (midi: number, hand: 'right' | 'left', durationMs: number) => {
+      const clampedMidi = Math.max(21, Math.min(108, midi));
       setActiveNotes((prev) => {
-        if (!prev.has(clampedMidi)) return prev;
         const next = new Map(prev);
-        next.delete(clampedMidi);
+        next.set(clampedMidi, hand);
         return next;
       });
-    }, Math.max(90, durationMs));
-    activeTimersRef.current.push(timerId);
-  }, []);
+      const timerId = window.setTimeout(() => {
+        setActiveNotes((prev) => {
+          if (!prev.has(clampedMidi)) return prev;
+          const next = new Map(prev);
+          next.delete(clampedMidi);
+          return next;
+        });
+      }, Math.max(90, durationMs));
+      activeTimersRef.current.push(timerId);
+    },
+    []
+  );
 
   const tickPlayback = useCallback(
     (nowMs: number) => {
@@ -208,7 +228,6 @@ export function App() {
       playbackPosRef.current += dtSec * curSpeed;
       const pos = playbackPosRef.current;
 
-      // Metronome pulse
       if (metronomeRef.current && currentScore.defaultBpm > 0) {
         const secPerBeat = 60 / currentScore.defaultBpm;
         const beatIdx = Math.floor(pos / secPerBeat);
@@ -218,15 +237,20 @@ export function App() {
         }
       }
 
-      // Trigger all steps due up to current musical position
       const steps = currentScore.steps;
       while (
         nextStepIdxRef.current < steps.length &&
         steps[nextStepIdxRef.current].timeSec <= pos
       ) {
         const step = steps[nextStepIdxRef.current];
-        if (currentScore.format !== 'abc') {
+        if (isOsmdFormat(currentScore.format)) {
           syncOsmdCursorToIndex(step.stepIndex);
+        } else if (step.visualPos) {
+          setVisualCursor(step.visualPos);
+          const pageEl = pageRefs.current[step.visualPos.pageIndex];
+          if (pageEl && step.stepIndex % 6 === 0) {
+            pageEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
         }
         setCurrentMeasure(step.measureNumber);
 
@@ -257,8 +281,10 @@ export function App() {
           lastBeatIndexRef.current = -1;
           setCurrentTimeSec(0);
           setCurrentMeasure(1);
-          if (currentScore.format !== 'abc') {
+          if (isOsmdFormat(currentScore.format)) {
             syncOsmdCursorToIndex(0);
+          } else {
+            setVisualCursor(currentScore.steps[0]?.visualPos ?? null);
           }
         } else {
           stopPlayback(true);
@@ -280,8 +306,10 @@ export function App() {
       playbackPosRef.current = 0;
       nextStepIdxRef.current = 0;
       lastBeatIndexRef.current = -1;
-      if (currentScore.format !== 'abc') {
+      if (isOsmdFormat(currentScore.format)) {
         syncOsmdCursorToIndex(0);
+      } else {
+        setVisualCursor(currentScore.steps[0]?.visualPos ?? null);
       }
     }
 
@@ -311,7 +339,6 @@ export function App() {
       playbackPosRef.current = clamped;
       setCurrentTimeSec(clamped);
 
-      // Find first step >= clamped
       let idx = 0;
       while (idx < currentScore.steps.length && currentScore.steps[idx].timeSec < clamped) {
         idx += 1;
@@ -320,8 +347,10 @@ export function App() {
       const stepForDisplay = currentScore.steps[Math.max(0, idx - 1)] || currentScore.steps[0];
       if (stepForDisplay) {
         setCurrentMeasure(stepForDisplay.measureNumber);
-        if (currentScore.format !== 'abc') {
+        if (isOsmdFormat(currentScore.format)) {
           syncOsmdCursorToIndex(stepForDisplay.stepIndex);
+        } else if (stepForDisplay.visualPos) {
+          setVisualCursor(stepForDisplay.visualPos);
         }
       }
 
@@ -336,10 +365,12 @@ export function App() {
     async (content: string | Blob, format: SheetFormat, fallbackTitle: string) => {
       stopPlayback(true);
       setIsLoading(true);
+      setLoadingText('Đang đọc và dựng khuông nhạc...');
       setErrorMsg(null);
+      setInfoMsg(null);
+      setVisualCursor(null);
       setShowAbcEditor(false);
 
-      // Give React a frame to ensure container is visible
       await new Promise((r) => requestAnimationFrame(r));
 
       try {
@@ -401,7 +432,10 @@ export function App() {
     async (abcText: string, fallbackTitle: string) => {
       stopPlayback(true);
       setIsLoading(true);
+      setLoadingText('Đang dựng ký âm ABC...');
       setErrorMsg(null);
+      setInfoMsg(null);
+      setVisualCursor(null);
       setAbcDraft(abcText);
 
       await new Promise((r) => requestAnimationFrame(r));
@@ -422,9 +456,7 @@ export function App() {
       } catch (err) {
         console.error(err);
         setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : 'Không thể đọc file ABC notation.'
+          err instanceof Error ? err.message : 'Không thể đọc file ABC notation.'
         );
       } finally {
         setIsLoading(false);
@@ -447,15 +479,13 @@ export function App() {
     [loadAbcContent, loadOsmdContent]
   );
 
-  // Load first sample on startup
   useEffect(() => {
     loadSample(SAMPLE_SHEETS[0].id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Re-render OSMD when zoom changes
   useEffect(() => {
-    if (osmdRef.current && score && score.format !== 'abc') {
+    if (osmdRef.current && score && isOsmdFormat(score.format)) {
       try {
         osmdRef.current.Zoom = zoom;
         osmdRef.current.render();
@@ -466,7 +496,6 @@ export function App() {
     }
   }, [zoom, score]);
 
-  // Keyboard shortcut: Space to play/pause
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -480,7 +509,6 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [togglePlay]);
 
-  // Cleanup on unmount
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
@@ -494,6 +522,7 @@ export function App() {
       const baseTitle = stripExtension(file.name);
       setActiveSampleId(null);
       setErrorMsg(null);
+      setInfoMsg(null);
 
       if (ext === 'xml' || ext === 'musicxml') {
         const text = await file.text();
@@ -503,6 +532,7 @@ export function App() {
       } else if (ext === 'mid' || ext === 'midi') {
         try {
           setIsLoading(true);
+          setLoadingText('Đang chuyển đổi MIDI sang khuông nhạc...');
           const buffer = await file.arrayBuffer();
           const xml = convertMidiToMusicXml(buffer, baseTitle);
           await loadOsmdContent(xml, 'midi', baseTitle);
@@ -517,17 +547,52 @@ export function App() {
       } else if (ext === 'abc' || ext === 'txt') {
         const text = await file.text();
         await loadAbcContent(text, baseTitle);
-      } else if (ext === 'pdf' || ext === 'png' || ext === 'jpg' || ext === 'jpeg') {
-        setErrorMsg(
-          `File .${ext} là hình ảnh/PDF tĩnh nên chưa chứa dữ liệu nốt nhạc số. Hãy xuất bản nhạc từ MuseScore / Finale / Sibelius / Flat.io sang định dạng .musicxml, .mxl, .mid hoặc .abc rồi tải lên nhé!`
+      } else if (ext === 'pdf' || ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp') {
+        stopPlayback(true);
+        setIsLoading(true);
+        setLoadingText(
+          ext === 'pdf'
+            ? 'Đang mở trang PDF & quét nốt nhạc tự động...'
+            : 'Đang mở ảnh bản nhạc & quét nốt nhạc tự động...'
         );
+        setShowAbcEditor(false);
+        try {
+          if (osmdContainerRef.current) {
+            osmdContainerRef.current.innerHTML = '';
+            osmdRef.current = null;
+          }
+          if (abcContainerRef.current) {
+            abcContainerRef.current.innerHTML = '';
+          }
+          const parsed =
+            ext === 'pdf'
+              ? await parsePdfSheet(file, baseTitle)
+              : await parseImageSheet(file, baseTitle);
+
+          setScore(parsed);
+          setCurrentMeasure(1);
+          setCurrentTimeSec(0);
+          setVisualCursor(parsed.steps[0]?.visualPos ?? null);
+          if (parsed.omrNotice) {
+            setInfoMsg(parsed.omrNotice);
+          }
+        } catch (err) {
+          console.error(err);
+          setErrorMsg(
+            err instanceof Error
+              ? `Không thể mở file ${ext.toUpperCase()}: ${err.message}`
+              : 'Không thể mở file PDF/ảnh này.'
+          );
+        } finally {
+          setIsLoading(false);
+        }
       } else {
         setErrorMsg(
-          `Định dạng .${ext || '?'} chưa được hỗ trợ. Vui lòng chọn file .musicxml, .xml, .mxl, .mid, .midi hoặc .abc.`
+          `Định dạng .${ext || '?'} chưa được hỗ trợ. Vui lòng chọn file .pdf, ảnh (.png/.jpg), .musicxml, .mxl, .mid hoặc .abc.`
         );
       }
     },
-    [loadAbcContent, loadOsmdContent]
+    [loadAbcContent, loadOsmdContent, stopPlayback]
   );
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -561,6 +626,8 @@ export function App() {
     [highlightNoteTemporarily, instrument]
   );
 
+  const canPlay = Boolean(score && score.steps.length > 0 && !isLoading);
+
   return (
     <div
       className="app-shell"
@@ -577,7 +644,7 @@ export function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".musicxml,.xml,.mxl,.mid,.midi,.abc,.txt"
+        accept=".pdf,.png,.jpg,.jpeg,.webp,.musicxml,.xml,.mxl,.mid,.midi,.abc,.txt"
         style={{ display: 'none' }}
         onChange={handleFileInputChange}
       />
@@ -586,36 +653,38 @@ export function App() {
       <header className="top-header">
         <div className="brand">
           <div className="brand-icon">
-            <Music size={20} />
+            <Music size={18} />
           </div>
-          <div>
+          <div className="brand-text">
             <div className="brand-title">SheetFlow</div>
-            <div className="brand-subtitle">Đọc &amp; Chơi Bản Nhạc Trực Tuyến</div>
+            <div className="brand-subtitle">Đọc &amp; Chơi Bản Nhạc</div>
           </div>
         </div>
 
         <div className="header-actions">
           <button
             type="button"
-            className={`btn btn-ghost-dark ${showAbcEditor ? 'active' : ''}`}
+            className={`btn btn-ghost-dark hide-xs ${showAbcEditor ? 'active' : ''}`}
             onClick={() => {
               if (!showAbcEditor && !abcDraft) {
                 setAbcDraft(SAMPLE_SHEETS[2].content);
               }
               setShowAbcEditor((v) => !v);
             }}
+            title="Soạn nhanh ABC"
           >
             <SlidersHorizontal size={15} />
-            Soạn ABC
+            <span className="btn-label">Soạn ABC</span>
           </button>
 
           <button
             type="button"
             className={`btn btn-ghost-dark ${showPiano ? 'active' : ''}`}
             onClick={() => setShowPiano((v) => !v)}
+            title="Ẩn/hiện bàn phím đàn"
           >
             <Keyboard size={15} />
-            Phím đàn
+            <span className="btn-label">Phím đàn</span>
           </button>
 
           <button
@@ -624,7 +693,7 @@ export function App() {
             onClick={() => fileInputRef.current?.click()}
           >
             <Upload size={15} />
-            Tải file sheet lên
+            <span>Tải sheet</span>
           </button>
         </div>
       </header>
@@ -632,7 +701,7 @@ export function App() {
       {/* Sample Library & Supported Formats Bar */}
       <div className="library-bar">
         <div className="library-pills">
-          <span className="library-label">Bản nhạc mẫu:</span>
+          <span className="library-label">Mẫu:</span>
           {SAMPLE_SHEETS.map((s) => (
             <button
               key={s.id}
@@ -647,8 +716,8 @@ export function App() {
           ))}
         </div>
         <div className="format-hint">
-          Hỗ trợ: <strong>.musicxml</strong>, <strong>.xml</strong>, <strong>.mxl</strong>,{' '}
-          <strong>.mid</strong>, <strong>.abc</strong> (kéo thả file vào bất kỳ đâu)
+          Hỗ trợ: <strong>.pdf</strong>, <strong>ảnh</strong>, <strong>.musicxml</strong>,{' '}
+          <strong>.mxl</strong>, <strong>.mid</strong>, <strong>.abc</strong>
         </div>
       </div>
 
@@ -668,6 +737,20 @@ export function App() {
           </div>
         )}
 
+        {infoMsg && (
+          <div className="status-banner info" role="status">
+            <span>{infoMsg}</span>
+            <button
+              type="button"
+              className="icon-btn-light"
+              onClick={() => setInfoMsg(null)}
+              aria-label="Đóng thông báo"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {showAbcEditor && (
           <section className="abc-editor-panel">
             <div className="abc-editor-header">
@@ -680,7 +763,7 @@ export function App() {
                   void loadAbcContent(abcDraft, 'Bản nhạc ABC tự soạn');
                 }}
               >
-                Hiển thị &amp; Nạp bản nhạc
+                Hiển thị &amp; Nạp
               </button>
             </div>
             <textarea
@@ -700,18 +783,22 @@ export function App() {
               <div className="score-submeta">
                 {score.composer && <span>{score.composer}</span>}
                 <span className="badge">{score.format.toUpperCase()}</span>
-                <span>{score.totalMeasures} ô nhịp</span>
-                <span>•</span>
-                <span>{effectiveBpm} BPM</span>
+                {score.steps.length > 0 && (
+                  <>
+                    <span>{score.totalMeasures} ô nhịp</span>
+                    <span>•</span>
+                    <span>{effectiveBpm} BPM</span>
+                  </>
+                )}
               </div>
             </div>
 
-            {score.format !== 'abc' && (
+            {isOsmdFormat(score.format) && (
               <div className="zoom-controls" aria-label="Phóng to thu nhỏ bản nhạc">
                 <button
                   type="button"
                   className="icon-btn-light"
-                  onClick={() => setZoom((z) => Math.max(0.6, +(z - 0.1).toFixed(2)))}
+                  onClick={() => setZoom((z) => Math.max(0.45, +(z - 0.1).toFixed(2)))}
                   title="Thu nhỏ"
                 >
                   <ZoomOut size={16} />
@@ -734,20 +821,61 @@ export function App() {
           {isLoading && (
             <div className="sheet-loading">
               <div className="spinner" />
-              <span>Đang đọc và dựng khuông nhạc...</span>
+              <span>{loadingText}</span>
             </div>
           )}
 
+          {/* OSMD Container */}
           <div
             ref={osmdContainerRef}
             className="osmd-mount"
-            style={{ display: score?.format === 'abc' ? 'none' : 'block' }}
+            style={{ display: isOsmdFormat(score?.format) || !score ? 'block' : 'none' }}
           />
+
+          {/* ABC Container */}
           <div
             ref={abcContainerRef}
             className="abc-mount"
             style={{ display: score?.format === 'abc' ? 'block' : 'none' }}
           />
+
+          {/* PDF / Image Pages Container with Animated OMR Playhead */}
+          {isPageFormat(score?.format) && score?.pages && (
+            <div className="pdf-pages-stack">
+              {score.pages.map((pg) => {
+                const cursorHere =
+                  visualCursor && visualCursor.pageIndex === pg.pageIndex ? visualCursor : null;
+                return (
+                  <div
+                    key={pg.pageIndex}
+                    ref={(el) => {
+                      pageRefs.current[pg.pageIndex] = el;
+                    }}
+                    className="pdf-page-frame"
+                  >
+                    <img
+                      src={pg.dataUrl}
+                      alt={`Trang ${pg.pageIndex + 1}`}
+                      className="pdf-page-img"
+                    />
+                    {cursorHere && (
+                      <div
+                        className="pdf-playhead"
+                        style={{
+                          left: `${cursorHere.xRatio * 100}%`,
+                          top: `${cursorHere.yTopRatio * 100}%`,
+                          height: `${Math.max(4, (cursorHere.yBottomRatio - cursorHere.yTopRatio) * 100)}%`,
+                        }}
+                      />
+                    )}
+                    <span className="page-number-tag">
+                      Trang {pg.pageIndex + 1} / {score.pages!.length}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </main>
 
@@ -758,44 +886,46 @@ export function App() {
 
       {/* Studio Transport & Playback Controls */}
       <footer className="transport-bar">
-        <div className="progress-row">
-          <span className="time-code">{formatTime(currentTimeSec / speed)}</span>
-          <input
-            type="range"
-            className="scrub-slider"
-            min={0}
-            max={score?.totalDurationSec || 1}
-            step={0.05}
-            value={Math.min(currentTimeSec, score?.totalDurationSec || 1)}
-            onChange={(e) => seekTo(Number(e.target.value))}
-            disabled={!score}
-            aria-label="Tiến độ phát bản nhạc"
-          />
-          <span className="time-code right">
-            {formatTime((score?.totalDurationSec || 0) / speed)}
-          </span>
-        </div>
+        {canPlay && (
+          <div className="progress-row">
+            <span className="time-code">{formatTime(currentTimeSec / speed)}</span>
+            <input
+              type="range"
+              className="scrub-slider"
+              min={0}
+              max={score?.totalDurationSec || 1}
+              step={0.05}
+              value={Math.min(currentTimeSec, score?.totalDurationSec || 1)}
+              onChange={(e) => seekTo(Number(e.target.value))}
+              aria-label="Tiến độ phát bản nhạc"
+            />
+            <span className="time-code right">
+              {formatTime((score?.totalDurationSec || 0) / speed)}
+            </span>
+          </div>
+        )}
 
         <div className="controls-row">
-          {/* Left: Transport */}
-          <div className="controls-group">
+          {/* Primary Transport */}
+          <div className="controls-group primary-controls">
             <button
               type="button"
               className="play-btn"
               onClick={togglePlay}
-              disabled={!score || isLoading}
+              disabled={!canPlay}
               title={isPlaying ? 'Tạm dừng (Space)' : 'Phát nhạc (Space)'}
             >
-              {isPlaying ? <Pause size={20} /> : <Play size={20} style={{ marginLeft: 2 }} />}
+              {isPlaying ? <Pause size={18} /> : <Play size={18} style={{ marginLeft: 2 }} />}
             </button>
 
             <button
               type="button"
               className="ctrl-icon-btn"
               onClick={() => stopPlayback(true)}
+              disabled={!canPlay}
               title="Về đầu bài"
             >
-              <RotateCcw size={16} />
+              <RotateCcw size={15} />
             </button>
 
             <button
@@ -804,28 +934,37 @@ export function App() {
               onClick={() => setIsLooping((v) => !v)}
               title="Lặp lại bản nhạc"
             >
-              <Repeat size={16} />
+              <Repeat size={15} />
             </button>
 
             <button
               type="button"
-              className={`btn btn-ghost-dark ${metronomeOn ? 'active' : ''}`}
-              style={{ padding: '7px 11px' }}
+              className={`btn btn-ghost-dark compact-btn ${metronomeOn ? 'active' : ''}`}
               onClick={() => setMetronomeOn((v) => !v)}
               title="Bật/tắt máy đếm nhịp"
             >
               Đếm nhịp
             </button>
 
-            {score && (
+            {score && score.steps.length > 0 && (
               <span className="measure-pill">
-                Ô nhịp {currentMeasure} / {score.totalMeasures}
+                {currentMeasure}/{score.totalMeasures}
               </span>
             )}
+
+            <button
+              type="button"
+              className={`ctrl-icon-btn mobile-settings-btn ${showMobileSettings ? 'active' : ''}`}
+              onClick={() => setShowMobileSettings((v) => !v)}
+              title="Cài đặt nhạc cụ, tốc độ, tone"
+              aria-label="Cài đặt phát nhạc"
+            >
+              <Settings2 size={16} />
+            </button>
           </div>
 
-          {/* Right: Instrument, Tempo, Transpose, Volume */}
-          <div className="controls-group">
+          {/* Secondary Settings (always visible on desktop, collapsible drawer on mobile) */}
+          <div className={`controls-group secondary-controls ${showMobileSettings ? 'open' : ''}`}>
             <label className="control-chip" title="Chọn nhạc cụ phát">
               <span>Nhạc cụ:</span>
               <select
@@ -834,8 +973,8 @@ export function App() {
               >
                 <option value="piano">Grand Piano</option>
                 <option value="epiano">Electric Piano</option>
-                <option value="strings">Dàn dây (Strings)</option>
-                <option value="flute">Sáo (Flute)</option>
+                <option value="strings">Dàn dây</option>
+                <option value="flute">Sáo</option>
               </select>
             </label>
 
@@ -862,7 +1001,7 @@ export function App() {
               >
                 −
               </button>
-              <span style={{ minWidth: 26, textAlign: 'center', fontVariantNumeric: 'tabular-nums' }}>
+              <span style={{ minWidth: 24, textAlign: 'center', fontVariantNumeric: 'tabular-nums' }}>
                 {transpose > 0 ? `+${transpose}` : transpose}
               </span>
               <button
@@ -918,7 +1057,7 @@ export function App() {
           <div className="drag-card">
             <Upload size={44} color="#d97706" />
             <h3>Thả file bản nhạc vào đây</h3>
-            <p>Hỗ trợ MusicXML (.musicxml, .xml, .mxl), MIDI (.mid, .midi) và ABC (.abc)</p>
+            <p>Hỗ trợ PDF, ảnh (.png, .jpg), MusicXML (.musicxml, .xml, .mxl), MIDI (.mid) và ABC (.abc)</p>
           </div>
         </div>
       )}
