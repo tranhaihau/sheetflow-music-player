@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 import {
+  Download,
+  ExternalLink,
   FileMusic,
   Keyboard,
   Music,
@@ -10,6 +12,7 @@ import {
   RotateCcw,
   Settings2,
   SlidersHorizontal,
+  Sparkles,
   Upload,
   Volume2,
   VolumeX,
@@ -19,6 +22,12 @@ import {
 import { synthEngine } from './audio/synthEngine';
 import { PianoKeyboard } from './components/PianoKeyboard';
 import { renderAndParseAbc } from './music/abcParser';
+import {
+  convertPagesToMusicXmlWithGemini,
+  getSavedGeminiApiKey,
+  renderFileToPages,
+  saveGeminiApiKey,
+} from './music/aiPdfToMusicXml';
 import { convertMidiToMusicXml } from './music/midiToMusicXml';
 import { extractOsmdTimeline } from './music/osmdTimeline';
 import {
@@ -27,7 +36,13 @@ import {
   type PdfStaffMode,
 } from './music/pdfOmrParser';
 import { SAMPLE_SHEETS } from './music/sampleSheets';
-import type { InstrumentType, ParsedScore, SheetFormat, VisualCursorPos } from './types/music';
+import type {
+  InstrumentType,
+  ParsedScore,
+  RenderedPage,
+  SheetFormat,
+  VisualCursorPos,
+} from './types/music';
 
 function formatTime(sec: number): string {
   const safe = Math.max(0, Math.floor(sec));
@@ -57,10 +72,16 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
   const lastMediaFileRef = useRef<{ file: File; ext: string; title: string } | null>(null);
+  const pendingMediaFileRef = useRef<{ file: File; ext: string; title: string } | null>(null);
 
   const [score, setScore] = useState<ParsedScore | null>(null);
   const [pdfKeyFifths, setPdfKeyFifths] = useState<number>(0);
   const [pdfStaffMode, setPdfStaffMode] = useState<PdfStaffMode>('auto');
+  const [geminiApiKey, setGeminiApiKey] = useState<string>(() => getSavedGeminiApiKey());
+  const [apiKeyDraft, setApiKeyDraft] = useState<string>(() => getSavedGeminiApiKey());
+  const [showAiModal, setShowAiModal] = useState<boolean>(false);
+  const [convertedXml, setConvertedXml] = useState<{ xml: string; filename: string } | null>(null);
+  const [originalPdfPages, setOriginalPdfPages] = useState<RenderedPage[]>([]);
   const [activeSampleId, setActiveSampleId] = useState<string | null>(SAMPLE_SHEETS[0].id);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [loadingText, setLoadingText] = useState<string>('Đang đọc và dựng khuông nhạc...');
@@ -576,6 +597,56 @@ export function App() {
     [stopPlayback]
   );
 
+  const convertPdfWithAi = useCallback(
+    async (file: File, ext: string, baseTitle: string, apiKey: string) => {
+      stopPlayback(true);
+      setIsLoading(true);
+      setLoadingText('Bước 1/2: Đang tách ảnh từng trang PDF...');
+      setErrorMsg(null);
+      setInfoMsg(null);
+      setConvertedXml(null);
+      setShowAbcEditor(false);
+
+      try {
+        const pages = await renderFileToPages(file, 6);
+        setOriginalPdfPages(pages);
+
+        const xml = await convertPagesToMusicXmlWithGemini(pages, apiKey, (status) => {
+          setLoadingText(`Bước 2/2: ${status}`);
+        });
+
+        setConvertedXml({ xml, filename: `${baseTitle}.musicxml` });
+        await loadOsmdContent(xml, 'musicxml', baseTitle);
+        setInfoMsg(
+          `Đã tự động chuyển đổi ${pages.length} trang ${ext.toUpperCase()} sang MusicXML bằng AI! Bạn có thể bấm nút "Tải .musicxml" để lưu lại dùng sau.`
+        );
+      } catch (err) {
+        console.error(err);
+        const message =
+          err instanceof Error ? err.message : 'Chuyển đổi AI thất bại.';
+        setErrorMsg(`Chuyển đổi AI chưa thành công: ${message} — Đã mở bản PDF gốc để bạn xem.`);
+        // Fall back gracefully to displaying the PDF
+        await loadMediaSheet(file, ext, baseTitle, pdfKeyFifths, pdfStaffMode);
+      }
+    },
+    [loadMediaSheet, loadOsmdContent, pdfKeyFifths, pdfStaffMode, stopPlayback]
+  );
+
+  const downloadConvertedXml = useCallback(() => {
+    if (!convertedXml) return;
+    const blob = new Blob([convertedXml.xml], {
+      type: 'application/vnd.recordare.musicxml+xml;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = convertedXml.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, [convertedXml]);
+
   const handleUploadedFile = useCallback(
     async (file: File) => {
       const ext = getFileExtension(file.name);
@@ -583,6 +654,8 @@ export function App() {
       setActiveSampleId(null);
       setErrorMsg(null);
       setInfoMsg(null);
+      setConvertedXml(null);
+      setOriginalPdfPages([]);
 
       if (ext === 'xml' || ext === 'musicxml') {
         lastMediaFileRef.current = null;
@@ -598,6 +671,7 @@ export function App() {
           setLoadingText('Đang chuyển đổi MIDI sang khuông nhạc...');
           const buffer = await file.arrayBuffer();
           const xml = convertMidiToMusicXml(buffer, baseTitle);
+          setConvertedXml({ xml, filename: `${baseTitle}.musicxml` });
           await loadOsmdContent(xml, 'midi', baseTitle);
         } catch (err) {
           setIsLoading(false);
@@ -615,14 +689,22 @@ export function App() {
         lastMediaFileRef.current = { file, ext, title: baseTitle };
         setPdfKeyFifths(0);
         setPdfStaffMode('auto');
-        await loadMediaSheet(file, ext, baseTitle, 0, 'auto');
+
+        const activeKey = getSavedGeminiApiKey();
+        if (activeKey) {
+          await convertPdfWithAi(file, ext, baseTitle, activeKey);
+        } else {
+          pendingMediaFileRef.current = { file, ext, title: baseTitle };
+          setApiKeyDraft('');
+          setShowAiModal(true);
+        }
       } else {
         setErrorMsg(
           `Định dạng .${ext || '?'} chưa được hỗ trợ. Vui lòng chọn file .pdf, ảnh (.png/.jpg), .musicxml, .mxl, .mid hoặc .abc.`
         );
       }
     },
-    [loadAbcContent, loadMediaSheet, loadOsmdContent]
+    [convertPdfWithAi, loadAbcContent, loadOsmdContent]
   );
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -705,6 +787,21 @@ export function App() {
           >
             <SlidersHorizontal size={15} />
             <span className="btn-label">Soạn ABC</span>
+          </button>
+
+          <button
+            type="button"
+            className={`btn btn-ghost-dark ${geminiApiKey ? 'active' : ''}`}
+            onClick={() => {
+              pendingMediaFileRef.current = null;
+              setApiKeyDraft(geminiApiKey);
+              setShowAiModal(true);
+            }}
+            title="Cài đặt AI đọc PDF sang MusicXML"
+          >
+            <Sparkles size={14} />
+            <span>AI</span>
+            {geminiApiKey && <span className="ai-dot" />}
           </button>
 
           <button
@@ -823,73 +920,107 @@ export function App() {
               </div>
             </div>
 
-            {isOsmdFormat(score.format) && (
-              <div className="zoom-controls" aria-label="Phóng to thu nhỏ bản nhạc">
+            <div className="pdf-omr-bar">
+              {convertedXml && (
                 <button
                   type="button"
-                  className="icon-btn-light"
-                  onClick={() => setZoom((z) => Math.max(0.45, +(z - 0.1).toFixed(2)))}
-                  title="Thu nhỏ"
+                  className="export-xml-btn"
+                  onClick={downloadConvertedXml}
+                  title="Tải file MusicXML đã chuyển đổi về máy"
                 >
-                  <ZoomOut size={16} />
+                  <Download size={14} />
+                  <span>Tải .musicxml</span>
                 </button>
-                <span className="zoom-value">{Math.round(zoom * 100)}%</span>
-                <button
-                  type="button"
-                  className="icon-btn-light"
-                  onClick={() => setZoom((z) => Math.min(1.6, +(z + 0.1).toFixed(2)))}
-                  title="Phóng to"
-                >
-                  <ZoomIn size={16} />
-                </button>
-              </div>
-            )}
+              )}
 
-            {isPageFormat(score.format) && (
-              <div className="pdf-omr-bar">
-                <label className="pdf-omr-select">
-                  <span>Hóa biểu:</span>
-                  <select
-                    value={pdfKeyFifths}
-                    onChange={(e) => {
-                      const nextKey = Number(e.target.value);
-                      setPdfKeyFifths(nextKey);
+              {isOsmdFormat(score.format) && (
+                <div className="zoom-controls" aria-label="Phóng to thu nhỏ bản nhạc">
+                  <button
+                    type="button"
+                    className="icon-btn-light"
+                    onClick={() => setZoom((z) => Math.max(0.45, +(z - 0.1).toFixed(2)))}
+                    title="Thu nhỏ"
+                  >
+                    <ZoomOut size={16} />
+                  </button>
+                  <span className="zoom-value">{Math.round(zoom * 100)}%</span>
+                  <button
+                    type="button"
+                    className="icon-btn-light"
+                    onClick={() => setZoom((z) => Math.min(1.6, +(z + 0.1).toFixed(2)))}
+                    title="Phóng to"
+                  >
+                    <ZoomIn size={16} />
+                  </button>
+                </div>
+              )}
+
+              {isPageFormat(score.format) && (
+                <>
+                  <button
+                    type="button"
+                    className="export-xml-btn"
+                    onClick={() => {
                       const last = lastMediaFileRef.current;
-                      if (last) {
-                        void loadMediaSheet(last.file, last.ext, last.title, nextKey, pdfStaffMode);
+                      if (!last) return;
+                      const activeKey = getSavedGeminiApiKey();
+                      if (activeKey) {
+                        void convertPdfWithAi(last.file, last.ext, last.title, activeKey);
+                      } else {
+                        pendingMediaFileRef.current = last;
+                        setApiKeyDraft('');
+                        setShowAiModal(true);
                       }
                     }}
                   >
-                    <option value={0}>C / Am (0)</option>
-                    <option value={-1}>F / Dm (1♭ Si♭)</option>
-                    <option value={-2}>Bb / Gm (2♭)</option>
-                    <option value={-3}>Eb / Cm (3♭)</option>
-                    <option value={1}>G / Em (1♯ Fa♯)</option>
-                    <option value={2}>D / Bm (2♯)</option>
-                    <option value={3}>A / F♯m (3♯)</option>
-                  </select>
-                </label>
+                    <Sparkles size={14} />
+                    <span>Đổi sang MusicXML (AI)</span>
+                  </button>
 
-                <label className="pdf-omr-select">
-                  <span>Khuông:</span>
-                  <select
-                    value={pdfStaffMode}
-                    onChange={(e) => {
-                      const nextMode = e.target.value as PdfStaffMode;
-                      setPdfStaffMode(nextMode);
-                      const last = lastMediaFileRef.current;
-                      if (last) {
-                        void loadMediaSheet(last.file, last.ext, last.title, pdfKeyFifths, nextMode);
-                      }
-                    }}
-                  >
-                    <option value="auto">Tự động</option>
-                    <option value="single-treble">1 dòng (Khóa Sol)</option>
-                    <option value="grand-staff">2 dòng Piano</option>
-                  </select>
-                </label>
-              </div>
-            )}
+                  <label className="pdf-omr-select">
+                    <span>Hóa biểu:</span>
+                    <select
+                      value={pdfKeyFifths}
+                      onChange={(e) => {
+                        const nextKey = Number(e.target.value);
+                        setPdfKeyFifths(nextKey);
+                        const last = lastMediaFileRef.current;
+                        if (last) {
+                          void loadMediaSheet(last.file, last.ext, last.title, nextKey, pdfStaffMode);
+                        }
+                      }}
+                    >
+                      <option value={0}>C / Am (0)</option>
+                      <option value={-1}>F / Dm (1♭ Si♭)</option>
+                      <option value={-2}>Bb / Gm (2♭)</option>
+                      <option value={-3}>Eb / Cm (3♭)</option>
+                      <option value={1}>G / Em (1♯ Fa♯)</option>
+                      <option value={2}>D / Bm (2♯)</option>
+                      <option value={3}>A / F♯m (3♯)</option>
+                    </select>
+                  </label>
+
+                  <label className="pdf-omr-select">
+                    <span>Khuông:</span>
+                    <select
+                      value={pdfStaffMode}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as PdfStaffMode;
+                        setPdfStaffMode(nextMode);
+                        const last = lastMediaFileRef.current;
+                        if (last) {
+                          void loadMediaSheet(last.file, last.ext, last.title, pdfKeyFifths, nextMode);
+                        }
+                      }}
+                    >
+                      <option value="auto">Tự động</option>
+                      <option value="single-treble">1 dòng (Khóa Sol)</option>
+                      <option value="grand-staff">2 dòng Piano</option>
+                    </select>
+                  </label>
+                </>
+              )}
+            </div>
           </div>
         )}
 
@@ -1134,6 +1265,125 @@ export function App() {
             <Upload size={44} color="#d97706" />
             <h3>Thả file bản nhạc vào đây</h3>
             <p>Hỗ trợ PDF, ảnh (.png, .jpg), MusicXML (.musicxml, .xml, .mxl), MIDI (.mid) và ABC (.abc)</p>
+          </div>
+        </div>
+      )}
+
+      {/* AI PDF-to-MusicXML Setup Modal */}
+      {showAiModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            setShowAiModal(false);
+            pendingMediaFileRef.current = null;
+          }}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <Sparkles size={18} color="#d97706" />
+                <span>Chuyển PDF → MusicXML bằng AI</span>
+              </div>
+              <button
+                type="button"
+                className="icon-btn-light"
+                onClick={() => {
+                  setShowAiModal(false);
+                  pendingMediaFileRef.current = null;
+                }}
+                aria-label="Đóng"
+              >
+                ✕
+              </button>
+            </div>
+
+            <p className="modal-desc">
+              Dán <strong>Gemini API Key miễn phí</strong> để mỗi khi tải file PDF/ảnh lên, app tự
+              động nhận diện toàn bộ nốt nhạc, hóa biểu và tiết tấu rồi chuyển thẳng thành file{' '}
+              <strong>MusicXML</strong> để phát chuẩn xác. Key chỉ lưu trên trình duyệt của bạn.
+            </p>
+
+            <a
+              className="modal-link"
+              href="https://aistudio.google.com/apikey"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span>Lấy Gemini API Key miễn phí tại Google AI Studio</span>
+              <ExternalLink size={14} />
+            </a>
+
+            <input
+              type="password"
+              className="modal-input"
+              placeholder="AIzaSy..."
+              value={apiKeyDraft}
+              onChange={(e) => setApiKeyDraft(e.target.value)}
+              autoComplete="off"
+            />
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ justifyContent: 'center' }}
+                disabled={!apiKeyDraft.trim()}
+                onClick={() => {
+                  const trimmed = apiKeyDraft.trim();
+                  saveGeminiApiKey(trimmed);
+                  setGeminiApiKey(trimmed);
+                  setShowAiModal(false);
+
+                  const pending = pendingMediaFileRef.current;
+                  pendingMediaFileRef.current = null;
+                  if (pending) {
+                    void convertPdfWithAi(pending.file, pending.ext, pending.title, trimmed);
+                  } else if (lastMediaFileRef.current) {
+                    const last = lastMediaFileRef.current;
+                    void convertPdfWithAi(last.file, last.ext, last.title, trimmed);
+                  }
+                }}
+              >
+                <Sparkles size={15} />
+                <span>
+                  {pendingMediaFileRef.current
+                    ? 'Lưu Key & Đổi PDF sang MusicXML ngay'
+                    : 'Lưu Gemini API Key'}
+                </span>
+              </button>
+
+              {pendingMediaFileRef.current && (
+                <button
+                  type="button"
+                  className="btn btn-secondary-light"
+                  onClick={() => {
+                    const pending = pendingMediaFileRef.current;
+                    pendingMediaFileRef.current = null;
+                    setShowAiModal(false);
+                    if (pending) {
+                      void loadMediaSheet(pending.file, pending.ext, pending.title, 0, 'auto');
+                    }
+                  }}
+                >
+                  Bỏ qua — mở bằng chế độ quét offline (Beta)
+                </button>
+              )}
+
+              {geminiApiKey && !pendingMediaFileRef.current && (
+                <button
+                  type="button"
+                  className="btn btn-secondary-light"
+                  onClick={() => {
+                    saveGeminiApiKey('');
+                    setGeminiApiKey('');
+                    setApiKeyDraft('');
+                    setShowAiModal(false);
+                  }}
+                >
+                  Xóa API Key đã lưu
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
