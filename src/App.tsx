@@ -21,7 +21,11 @@ import { PianoKeyboard } from './components/PianoKeyboard';
 import { renderAndParseAbc } from './music/abcParser';
 import { convertMidiToMusicXml } from './music/midiToMusicXml';
 import { extractOsmdTimeline } from './music/osmdTimeline';
-import { parseImageSheet, parsePdfSheet } from './music/pdfOmrParser';
+import {
+  parseImageSheet,
+  parsePdfSheet,
+  type PdfStaffMode,
+} from './music/pdfOmrParser';
 import { SAMPLE_SHEETS } from './music/sampleSheets';
 import type { InstrumentType, ParsedScore, SheetFormat, VisualCursorPos } from './types/music';
 
@@ -52,8 +56,11 @@ export function App() {
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const lastMediaFileRef = useRef<{ file: File; ext: string; title: string } | null>(null);
 
   const [score, setScore] = useState<ParsedScore | null>(null);
+  const [pdfKeyFifths, setPdfKeyFifths] = useState<number>(0);
+  const [pdfStaffMode, setPdfStaffMode] = useState<PdfStaffMode>('auto');
   const [activeSampleId, setActiveSampleId] = useState<string | null>(SAMPLE_SHEETS[0].id);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [loadingText, setLoadingText] = useState<string>('Đang đọc và dựng khuông nhạc...');
@@ -516,6 +523,59 @@ export function App() {
     };
   }, []);
 
+  const loadMediaSheet = useCallback(
+    async (
+      file: File,
+      ext: string,
+      baseTitle: string,
+      keyFifths: number,
+      staffMode: PdfStaffMode
+    ) => {
+      stopPlayback(true);
+      setIsLoading(true);
+      setLoadingText(
+        ext === 'pdf'
+          ? 'Đang mở trang PDF & quét nốt nhạc tự động...'
+          : 'Đang mở ảnh bản nhạc & quét nốt nhạc tự động...'
+      );
+      setShowAbcEditor(false);
+      setErrorMsg(null);
+      setInfoMsg(null);
+      try {
+        if (osmdContainerRef.current) {
+          osmdContainerRef.current.innerHTML = '';
+          osmdRef.current = null;
+        }
+        if (abcContainerRef.current) {
+          abcContainerRef.current.innerHTML = '';
+        }
+        const options = { keyFifths, staffMode };
+        const parsed =
+          ext === 'pdf'
+            ? await parsePdfSheet(file, baseTitle, options)
+            : await parseImageSheet(file, baseTitle, options);
+
+        setScore(parsed);
+        setCurrentMeasure(1);
+        setCurrentTimeSec(0);
+        setVisualCursor(parsed.steps[0]?.visualPos ?? null);
+        if (parsed.omrNotice) {
+          setInfoMsg(parsed.omrNotice);
+        }
+      } catch (err) {
+        console.error(err);
+        setErrorMsg(
+          err instanceof Error
+            ? `Không thể mở file ${ext.toUpperCase()}: ${err.message}`
+            : 'Không thể mở file PDF/ảnh này.'
+        );
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [stopPlayback]
+  );
+
   const handleUploadedFile = useCallback(
     async (file: File) => {
       const ext = getFileExtension(file.name);
@@ -525,11 +585,14 @@ export function App() {
       setInfoMsg(null);
 
       if (ext === 'xml' || ext === 'musicxml') {
+        lastMediaFileRef.current = null;
         const text = await file.text();
         await loadOsmdContent(text, 'musicxml', baseTitle);
       } else if (ext === 'mxl') {
+        lastMediaFileRef.current = null;
         await loadOsmdContent(file, 'mxl', baseTitle);
       } else if (ext === 'mid' || ext === 'midi') {
+        lastMediaFileRef.current = null;
         try {
           setIsLoading(true);
           setLoadingText('Đang chuyển đổi MIDI sang khuông nhạc...');
@@ -545,54 +608,21 @@ export function App() {
           );
         }
       } else if (ext === 'abc' || ext === 'txt') {
+        lastMediaFileRef.current = null;
         const text = await file.text();
         await loadAbcContent(text, baseTitle);
       } else if (ext === 'pdf' || ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp') {
-        stopPlayback(true);
-        setIsLoading(true);
-        setLoadingText(
-          ext === 'pdf'
-            ? 'Đang mở trang PDF & quét nốt nhạc tự động...'
-            : 'Đang mở ảnh bản nhạc & quét nốt nhạc tự động...'
-        );
-        setShowAbcEditor(false);
-        try {
-          if (osmdContainerRef.current) {
-            osmdContainerRef.current.innerHTML = '';
-            osmdRef.current = null;
-          }
-          if (abcContainerRef.current) {
-            abcContainerRef.current.innerHTML = '';
-          }
-          const parsed =
-            ext === 'pdf'
-              ? await parsePdfSheet(file, baseTitle)
-              : await parseImageSheet(file, baseTitle);
-
-          setScore(parsed);
-          setCurrentMeasure(1);
-          setCurrentTimeSec(0);
-          setVisualCursor(parsed.steps[0]?.visualPos ?? null);
-          if (parsed.omrNotice) {
-            setInfoMsg(parsed.omrNotice);
-          }
-        } catch (err) {
-          console.error(err);
-          setErrorMsg(
-            err instanceof Error
-              ? `Không thể mở file ${ext.toUpperCase()}: ${err.message}`
-              : 'Không thể mở file PDF/ảnh này.'
-          );
-        } finally {
-          setIsLoading(false);
-        }
+        lastMediaFileRef.current = { file, ext, title: baseTitle };
+        setPdfKeyFifths(0);
+        setPdfStaffMode('auto');
+        await loadMediaSheet(file, ext, baseTitle, 0, 'auto');
       } else {
         setErrorMsg(
           `Định dạng .${ext || '?'} chưa được hỗ trợ. Vui lòng chọn file .pdf, ảnh (.png/.jpg), .musicxml, .mxl, .mid hoặc .abc.`
         );
       }
     },
-    [loadAbcContent, loadOsmdContent, stopPlayback]
+    [loadAbcContent, loadMediaSheet, loadOsmdContent]
   );
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -812,6 +842,52 @@ export function App() {
                 >
                   <ZoomIn size={16} />
                 </button>
+              </div>
+            )}
+
+            {isPageFormat(score.format) && (
+              <div className="pdf-omr-bar">
+                <label className="pdf-omr-select">
+                  <span>Hóa biểu:</span>
+                  <select
+                    value={pdfKeyFifths}
+                    onChange={(e) => {
+                      const nextKey = Number(e.target.value);
+                      setPdfKeyFifths(nextKey);
+                      const last = lastMediaFileRef.current;
+                      if (last) {
+                        void loadMediaSheet(last.file, last.ext, last.title, nextKey, pdfStaffMode);
+                      }
+                    }}
+                  >
+                    <option value={0}>C / Am (0)</option>
+                    <option value={-1}>F / Dm (1♭ Si♭)</option>
+                    <option value={-2}>Bb / Gm (2♭)</option>
+                    <option value={-3}>Eb / Cm (3♭)</option>
+                    <option value={1}>G / Em (1♯ Fa♯)</option>
+                    <option value={2}>D / Bm (2♯)</option>
+                    <option value={3}>A / F♯m (3♯)</option>
+                  </select>
+                </label>
+
+                <label className="pdf-omr-select">
+                  <span>Khuông:</span>
+                  <select
+                    value={pdfStaffMode}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as PdfStaffMode;
+                      setPdfStaffMode(nextMode);
+                      const last = lastMediaFileRef.current;
+                      if (last) {
+                        void loadMediaSheet(last.file, last.ext, last.title, pdfKeyFifths, nextMode);
+                      }
+                    }}
+                  >
+                    <option value="auto">Tự động</option>
+                    <option value="single-treble">1 dòng (Khóa Sol)</option>
+                    <option value="grand-staff">2 dòng Piano</option>
+                  </select>
+                </label>
               </div>
             )}
           </div>
